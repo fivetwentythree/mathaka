@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
@@ -511,12 +512,12 @@ pub fn install_background_sync(out_dir: &Path, dry_run: bool) -> Result<String, 
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = (home, dry_run, Command::new);
+        let _ = (home, dry_run);
         Ok(format!("run: powershell -ExecutionPolicy Bypass -File \"{}\"", out_dir.join("install-sync-windows.ps1").display()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = (home, out_dir, dry_run, Command::new);
+        let _ = (home, out_dir, dry_run);
         Ok("templates generated; schedule `mathaka sync` via cron every minute".into())
     }
 }
@@ -558,7 +559,7 @@ pub fn uninstall_background_sync(dry_run: bool) -> Result<Option<String>, String
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (home, dry_run, Command::new);
+        let _ = (home, dry_run);
         Ok(None)
     }
 }
