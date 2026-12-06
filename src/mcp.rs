@@ -110,13 +110,13 @@ fn tool_defs() -> Value {
     json!([
         {
             "name": "search_memory",
-            "description": "Fast read-only SQLite FTS5 bm25() search across T3 Code, Codex CLI, Antigravity, and Claude Code session history (capped at 50 rows / 12 KB).",
+            "description": "Fast read-only SQLite FTS5 bm25() search across T3 Code, Codex CLI, Antigravity, Claude Code, and Gemini Web session history (capped at 50 rows / 12 KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "repo": {"type": "string"},
-                    "harness": {"type": "string", "enum": ["t3", "codex", "antigravity", "claude"]},
+                    "harness": {"type": "string", "enum": ["t3", "codex", "antigravity", "claude", "gemini_web"]},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
                 },
                 "required": ["query"]

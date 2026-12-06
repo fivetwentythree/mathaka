@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Mathaka — Gemini Memory Bridge",
+  "version": "0.1.0",
+  "description": "Captures your Gemini web conversations in Brave/Chromium locally into Mathaka (~/.mathaka/memory.db) via Native Messaging.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0HRRoyTRt2QpdF/itBu0qP1G39UyEfkuNPtXjd5Z2W40OJ25p1yMGGHfcg/SBZPFpP7SB+x1PtcAGwGkT6JRiLI+wByCfIdPP/3ZVZhbHS2qCEGEmdgxI55lQ1x+lnunLYp9Bvs98HhvwVqmEBWyTRzRE4LS2a/15Rm7qw3JHq0lE+6Gug2s6wU79MJvO3RC95jIBepCZqL7bb3rIj4+lOyOuN+jJ+e7azjHm7BRRyLQRaSkJpsyhNGtC7K3b47q1ox+HT8O0et8TmVO1mfUnGxF18e6AMCzTIj9acA5fn6Q8PVM/63iPbfR86pjIm6q/Ai4o9+w8L9BjkuTXAU6hQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*"
+  ],
+  "icons": {
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Mathaka — Gemini Memory Bridge",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

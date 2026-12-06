@@ -22,6 +22,8 @@ pub struct UserConfig {
     #[serde(default)]
     pub claude_projects_dirs: Vec<PathBuf>,
     #[serde(default)]
+    pub browser_dirs: Vec<PathBuf>,
+    #[serde(default)]
     pub disabled_harnesses: Vec<String>,
 }
 
@@ -61,6 +63,14 @@ pub fn home_dir() -> PathBuf {
 
 pub fn default_data_dir() -> PathBuf {
     home_dir().join(".mathaka")
+}
+
+pub fn default_browser_dir() -> PathBuf {
+    std::env::var("MATHAKA_BROWSER_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| expand_tilde(Path::new(s.trim())))
+        .unwrap_or_else(|| default_data_dir().join("browser"))
 }
 
 pub fn default_config_path() -> PathBuf {

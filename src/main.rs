@@ -1,3 +1,10 @@
+mod fmt;
+
+use fmt::{fmt_num, render_search, render_sql_table, render_stats, Theme};
+use mathaka::browser::{
+    browser_host_targets, install_native_host, run_native_host, uninstall_native_host,
+    DEFAULT_EXTENSION_ID, NATIVE_HOST_NAME,
+};
 use mathaka::ingest::{assert_output_safe, sync_all, SourceConfig};
 use mathaka::mcp::{
     auto_wire_mcp, install_background_sync, remove_agents_md, run_mcp_stdio,
@@ -7,8 +14,8 @@ use mathaka::store::{
     default_db_path, open_writable, search_memory, sql_memory, ReadOnlyDb, DEFAULT_TIMEOUT_MS,
 };
 use mathaka::util::{
-    default_config_path, default_data_dir, expand_tilde, floor_char_boundary, home_dir,
-    resolved_bin_path, UserConfig,
+    default_browser_dir, default_config_path, default_data_dir, expand_tilde,
+    home_dir, resolved_bin_path, UserConfig,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -65,6 +72,10 @@ fn print_help() {
            search <query> [--repo R] [--harness H] [--limit N] [--json]\n  \
            sql \"<SELECT ...>\"                  Strictly read-only SQL (250 ms timeout, 12 KiB cap)\n  \
            mcp                                 Run JSON-RPC 2.0 stdio MCP server\n  \
+           browser install-host [--browser brave|chrome|all] [--extension-id ID] [--dry-run]\n  \
+           browser uninstall-host [--browser brave|chrome|all] [--dry-run]\n  \
+           browser status                      Check Brave/Chromium Native Messaging & captured chats\n  \
+           native-host                         Run Chrome/Brave Native Messaging stdio host\n  \
            stats                               Show DB size, harness counts, and top repos\n  \
            bench                               Run real-data ingest, no-op sync, and FTS5 benchmarks\n  \
            init-configs [out_dir]              Write MCP, AGENTS.md, and daemon templates only\n  \
@@ -89,15 +100,18 @@ fn dispatch(db_override: Option<&Path>, args: &[String]) -> Result<(), String> {
         }
         "sql" => {
             ensure_db_exists(&db_path)?;
-            let ro = ReadOnlyDb::open(&db_path, DEFAULT_TIMEOUT_MS).map_err(|e| e.to_string())?;
-            let resp = sql_memory(&ro, &args[1..].join(" "))?;
-            println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
-            Ok(())
+            cmd_sql(&db_path, &args[1..])
         }
         "mcp" => run_mcp_stdio(&db_path),
+        "native-host" => run_native_host(&db_path, &default_browser_dir()),
+        "browser" => cmd_browser(&args[1..]),
+        arg if arg.starts_with("chrome-extension://") => {
+            // Chromium/Brave launches Native Messaging hosts with the caller origin as argv[1].
+            run_native_host(&db_path, &default_browser_dir())
+        }
         "stats" => {
             ensure_db_exists(&db_path)?;
-            cmd_stats(&db_path)
+            cmd_stats(&db_path, &args[1..])
         }
         "bench" => cmd_bench(),
         "doctor" => cmd_doctor(&db_path),
@@ -144,10 +158,28 @@ fn cmd_sync(db_path: &Path) -> Result<(), String> {
     assert_output_safe(db_path, &cfg)?;
     let mut conn = open_writable(db_path).map_err(|e| e.to_string())?;
     let s = sync_all(&mut conn, &cfg)?;
-    println!(
-        "synced in {:.2} ms | checked {} files ({} changed) | read {:.2} MB | parsed {} | inserted {} new events",
-        s.elapsed_ms, s.files_checked, s.files_ingested, s.bytes_scanned as f64 / 1_048_576.0, s.events_parsed, s.events_inserted
-    );
+    let theme = Theme::detect();
+    if s.files_ingested == 0 && s.events_inserted == 0 {
+        println!(
+            "{} {}  {}",
+            theme.bold_green("✓"),
+            theme.bold("Up to date"),
+            theme.dim(&format!("{} files checked · {:.2} ms", s.files_checked, s.elapsed_ms)),
+        );
+    } else {
+        println!(
+            "{} {}  {}",
+            theme.bold_green("✓"),
+            theme.bold(&format!("Synced +{} events", fmt_num(s.events_inserted as i64))),
+            theme.dim(&format!(
+                "{} of {} files · {:.2} MB · {:.2} ms",
+                s.files_ingested,
+                s.files_checked,
+                s.bytes_scanned as f64 / 1_048_576.0,
+                s.elapsed_ms,
+            )),
+        );
+    }
     Ok(())
 }
 
@@ -163,46 +195,108 @@ fn cmd_search(db_path: &Path, args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    let raw_query = parts.join(" ");
     let ro = ReadOnlyDb::open(db_path, DEFAULT_TIMEOUT_MS).map_err(|e| e.to_string())?;
-    let resp = search_memory(&ro, &parts.join(" "), repo.as_deref(), harness.as_deref(), limit)?;
+    let resp = search_memory(&ro, &raw_query, repo.as_deref(), harness.as_deref(), limit)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
     } else {
-        println!("Found {} hits in {:.2} ms (truncated={}):", resp.count, resp.elapsed_ms, resp.truncated);
-        for h in &resp.hits {
-            let sid = &h.session_id[..floor_char_boundary(&h.session_id, 12)];
-            println!("  [{} | {} | {} | seq={} | ts={}] {}", h.harness, h.repo.as_deref().unwrap_or("-"), sid, h.seq, h.ts, h.snippet.replace('\n', " "));
-        }
+        print!("{}", render_search(&resp, &raw_query, repo.as_deref(), harness.as_deref(), Theme::detect()));
     }
     Ok(())
 }
 
-fn cmd_stats(db_path: &Path) -> Result<(), String> {
+fn cmd_sql(db_path: &Path, args: &[String]) -> Result<(), String> {
+    let mut json_out = false;
+    let mut parts = Vec::new();
+    for a in args {
+        if a == "--json" {
+            json_out = true;
+        } else {
+            parts.push(a.as_str());
+        }
+    }
+    let ro = ReadOnlyDb::open(db_path, DEFAULT_TIMEOUT_MS).map_err(|e| e.to_string())?;
+    let resp = sql_memory(&ro, &parts.join(" "))?;
+    if json_out || !Theme::is_tty() {
+        println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+    } else {
+        print!("{}", render_sql_table(&resp, Theme::detect()));
+    }
+    Ok(())
+}
+
+fn cmd_stats(db_path: &Path, args: &[String]) -> Result<(), String> {
+    let json_out = args.iter().any(|a| a == "--json");
     let ro = ReadOnlyDb::open(db_path, DEFAULT_TIMEOUT_MS).map_err(|e| e.to_string())?;
     let by_h = sql_memory(&ro, "SELECT harness, COUNT(*) AS events, COUNT(DISTINCT session_id) AS sessions FROM events GROUP BY harness ORDER BY events DESC")?;
     let by_r = sql_memory(&ro, "SELECT COALESCE(repo,'<unattributed>') AS repo, COUNT(*) AS events FROM events GROUP BY repo ORDER BY events DESC LIMIT 15")?;
     let mb = std::fs::metadata(db_path).map(|m| m.len() as f64 / 1_048_576.0).unwrap_or(0.0);
-    println!("DB: {} ({mb:.2} MB)\nBy harness:\n{}\nTop repos:\n{}", db_path.display(), serde_json::to_string_pretty(&by_h.rows).unwrap_or_default(), serde_json::to_string_pretty(&by_r.rows).unwrap_or_default());
+    if json_out {
+        let out = serde_json::json!({
+            "db_path": db_path.display().to_string(),
+            "db_mb": mb,
+            "by_harness": by_h.rows,
+            "top_repos": by_r.rows,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    let harnesses: Vec<(String, i64, i64)> = by_h
+        .rows
+        .iter()
+        .filter_map(|r| Some((r.first()?.as_str()?.to_string(), r.get(1)?.as_i64()?, r.get(2)?.as_i64()?)))
+        .collect();
+    let repos: Vec<(String, i64)> = by_r
+        .rows
+        .iter()
+        .filter_map(|r| Some((r.first()?.as_str()?.to_string(), r.get(1)?.as_i64()?)))
+        .collect();
+    print!("{}", render_stats(db_path, mb, &harnesses, &repos, Theme::detect()));
     Ok(())
 }
 
 fn cmd_doctor(db_path: &Path) -> Result<(), String> {
+    let theme = Theme::detect();
     let (bin, cfg_path, user_cfg, src) = (resolved_bin_path(), default_config_path(), UserConfig::load_default()?, SourceConfig::discover_default()?);
-    println!("=== mathaka doctor (v{}) ===\nBinary: {bin}\nConfig: {} ({})", env!("CARGO_PKG_VERSION"), cfg_path.display(), if cfg_path.is_file() { "found" } else { "defaults" });
-    if !user_cfg.disabled_harnesses.is_empty() { println!("Disabled: {:?}", user_cfg.disabled_harnesses); }
-    println!("\nSources:");
-    println!("  [{}] T3 Code:     {}", if src.t3_db_path.is_some() { "OK" } else { "--" }, src.t3_db_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "not found".into()));
-    for (label, list) in [("Codex CLI:  ", &src.codex_roots), ("Antigravity:", &src.antigravity_brain_dirs), ("Claude Code:", &src.claude_projects_dirs)] {
-        if list.is_empty() { println!("  [--] {label} not found"); } else { for p in list { println!("  [OK] {label} {}", p.display()); } }
+    println!("{} {}", theme.bold("Mathaka Doctor"), theme.dim(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    println!("  {}  {bin}", theme.dim("Binary:"));
+    println!("  {}  {} {}", theme.dim("Config:"), cfg_path.display(), theme.dim(if cfg_path.is_file() { "(found)" } else { "(defaults)" }));
+    if !user_cfg.disabled_harnesses.is_empty() {
+        println!("  {}  {:?}", theme.dim("Disabled:"), user_cfg.disabled_harnesses);
     }
+    println!("\n{}", theme.bold("Sources"));
+    let ok = theme.bold_green("✓");
+    let miss = theme.dim("·");
+    let t3_pad = " ".repeat(10);
+    match &src.t3_db_path {
+        Some(p) => println!("  {ok} {}{t3_pad} {}", theme.harness("t3"), p.display()),
+        None => println!("  {miss} {}{t3_pad} {}", theme.dim("t3"), theme.dim("not found")),
+    }
+    for (name, list) in [
+        ("codex", &src.codex_roots),
+        ("antigravity", &src.antigravity_brain_dirs),
+        ("claude", &src.claude_projects_dirs),
+        ("gemini_web", &src.browser_dirs),
+    ] {
+        let pad = " ".repeat(12usize.saturating_sub(name.len()));
+        if list.is_empty() {
+            println!("  {miss} {}{pad} {}", theme.dim(name), theme.dim("not found"));
+        } else {
+            for p in list {
+                println!("  {ok} {}{pad} {}", theme.harness(name), p.display());
+            }
+        }
+    }
+    println!("\n{}", theme.bold("Database"));
     if db_path.is_file() {
         let mb = std::fs::metadata(db_path).map(|m| m.len() as f64 / 1_048_576.0).unwrap_or(0.0);
         let ro = ReadOnlyDb::open(db_path, DEFAULT_TIMEOUT_MS).ok();
         let ev = ro.as_ref().and_then(|r| r.conn.query_row("SELECT COUNT(*) FROM events", [], |x| x.get::<_, i64>(0)).ok()).unwrap_or(0);
         let se = ro.as_ref().and_then(|r| r.conn.query_row("SELECT COUNT(*) FROM sessions", [], |x| x.get::<_, i64>(0)).ok()).unwrap_or(0);
-        println!("\nDatabase: {} ({mb:.2} MB | {se} sessions | {ev} events)", db_path.display());
+        println!("  {ok} {}  {}", db_path.display(), theme.dim(&format!("{mb:.2} MB · {} sessions · {} events", fmt_num(se), fmt_num(ev))));
     } else {
-        println!("\nDatabase: {} (not created yet — run `mathaka setup`)", db_path.display());
+        println!("  {miss} {}  {}", db_path.display(), theme.dim("(not created yet — run `mathaka setup`)"));
     }
     Ok(())
 }
@@ -251,7 +345,7 @@ fn cmd_setup(db_path: &Path, config_db: Option<&Path>, args: &[String]) -> Resul
     if dry_run {
         println!("  [ ] {prefix}sync sessions into {}", db_path.display());
     } else {
-        print!("  [✓] ");
+        print!("  ");
         cmd_sync(db_path)?;
     }
 
@@ -318,6 +412,9 @@ fn cmd_uninstall(db_path: &Path, args: &[String]) -> Result<(), String> {
     for a in unwire_mcp(dry_run)? {
         println!("  [✓] MCP {:<12} {} ({})", a.harness, a.detail, a.path);
     }
+    for a in uninstall_native_host(None, dry_run)? {
+        println!("  [✓] Browser {:<8} {} ({})", a.browser, a.detail, a.path);
+    }
     if let Some(a) = remove_agents_md(&agents_md, dry_run)? {
         println!("  [✓] {:<16} {} ({})", a.harness, a.detail, a.path);
     }
@@ -338,6 +435,106 @@ fn cmd_uninstall(db_path: &Path, args: &[String]) -> Result<(), String> {
         println!("  [-] kept local DB at {} (pass --purge-db to remove it)", db_path.display());
     }
     Ok(())
+}
+
+fn cmd_browser(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "install-host" => {
+            let (mut browser, mut ext_ids, mut dry_run, mut i) = (None, Vec::new(), false, 1);
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--browser" | "-b" => {
+                        i += 1;
+                        browser = args.get(i).map(|s| s.as_str());
+                    }
+                    "--extension-id" | "--ext-id" => {
+                        i += 1;
+                        if let Some(raw) = args.get(i) {
+                            for part in raw.split(',').filter(|s| !s.trim().is_empty()) {
+                                ext_ids.push(part.trim().to_string());
+                            }
+                        }
+                    }
+                    "--dry-run" => dry_run = true,
+                    other => {
+                        if !other.starts_with('-') {
+                            ext_ids.push(other.to_string());
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let bin = resolved_bin_path();
+            let actions = install_native_host(&bin, browser, &ext_ids, dry_run)?;
+            if actions.is_empty() {
+                println!("No supported Chromium browsers detected. Pass `--browser brave` to force install.");
+            } else {
+                for a in actions {
+                    println!("  [✓] {:<14} {} ({})", a.browser, a.detail, a.path);
+                }
+                if !dry_run {
+                    println!(
+                        "\nNative host `{NATIVE_HOST_NAME}` ready for extension ID `{}`.\nNext: open brave://extensions, enable Developer mode, and click \"Load unpacked\" -> extensions/brave-gemini",
+                        ext_ids.first().map(|s| s.as_str()).unwrap_or(DEFAULT_EXTENSION_ID)
+                    );
+                }
+            }
+            Ok(())
+        }
+        "uninstall-host" => {
+            let (mut browser, mut dry_run, mut i) = (None, false, 1);
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--browser" | "-b" => {
+                        i += 1;
+                        browser = args.get(i).map(|s| s.as_str());
+                    }
+                    "--dry-run" => dry_run = true,
+                    _ => {}
+                }
+                i += 1;
+            }
+            let actions = uninstall_native_host(browser, dry_run)?;
+            if actions.is_empty() {
+                println!("No `{NATIVE_HOST_NAME}` native host manifests found.");
+            } else {
+                for a in actions {
+                    println!("  [✓] {:<14} {} ({})", a.browser, a.detail, a.path);
+                }
+            }
+            Ok(())
+        }
+        "status" => {
+            let spool = default_browser_dir();
+            let mut chats = 0usize;
+            if let Ok(rd) = std::fs::read_dir(spool.join("gemini")) {
+                chats = rd
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".jsonl"))
+                    .count();
+            }
+            println!("=== Mathaka Browser Bridge ===");
+            println!("Native host name: {NATIVE_HOST_NAME}");
+            println!("Default ext ID:   {DEFAULT_EXTENSION_ID}");
+            println!("Spool dir:        {} ({chats} Gemini chats)", spool.display());
+            println!("\nBrowsers:");
+            for t in browser_host_targets() {
+                let state = if t.manifest_path.is_file() {
+                    "installed"
+                } else if t.profile_dir.is_dir() {
+                    "detected (not installed)"
+                } else {
+                    "not found"
+                };
+                println!("  [{}] {:<14} {state} ({})", if t.manifest_path.is_file() { "OK" } else { "--" }, t.label, t.manifest_path.display());
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `browser` subcommand `{other}` (expected install-host, uninstall-host, or status)"
+        )),
+    }
 }
 
 fn cmd_bench() -> Result<(), String> {

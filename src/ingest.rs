@@ -2,9 +2,9 @@ use crate::store::{
     commit_units, load_watermarks, EventRecord, Purge, SessionRecord, SourceUnit, Watermark,
 };
 use crate::util::{
-    cross_harness_key, event_content_hash, expand_tilde, home_dir, is_codex_boilerplate, now_secs,
-    parse_iso8601_secs, sanitize_message, sanitize_tool_output, unwrap_user_prompt, RepoResolver,
-    UserConfig, MAX_ARTIFACT_BYTES, MAX_MESSAGE_BYTES,
+    cross_harness_key, default_browser_dir, event_content_hash, expand_tilde, home_dir,
+    is_codex_boilerplate, now_secs, parse_iso8601_secs, sanitize_message, sanitize_tool_output,
+    unwrap_user_prompt, RepoResolver, UserConfig, MAX_ARTIFACT_BYTES, MAX_MESSAGE_BYTES,
 };
 use memchr::memmem;
 use rusqlite::{Connection, OpenFlags};
@@ -42,6 +42,7 @@ pub struct SourceConfig {
     pub codex_roots: Vec<PathBuf>,
     pub antigravity_brain_dirs: Vec<PathBuf>,
     pub claude_projects_dirs: Vec<PathBuf>,
+    pub browser_dirs: Vec<PathBuf>,
 }
 
 impl SourceConfig {
@@ -95,7 +96,19 @@ impl SourceConfig {
             push_dirs(&mut claude_projects_dirs, &cfg.claude_projects_dirs);
         }
 
-        Ok(Self { t3_db_path, codex_roots, antigravity_brain_dirs, claude_projects_dirs })
+        let mut browser_dirs = Vec::new();
+        if !cfg.is_disabled("gemini_web") && !cfg.is_disabled("browser") {
+            push_dirs(&mut browser_dirs, &[default_browser_dir()]);
+            push_dirs(&mut browser_dirs, &cfg.browser_dirs);
+        }
+
+        Ok(Self {
+            t3_db_path,
+            codex_roots,
+            antigravity_brain_dirs,
+            claude_projects_dirs,
+            browser_dirs,
+        })
     }
 }
 
@@ -111,7 +124,12 @@ pub fn assert_output_safe(out: &Path, cfg: &SourceConfig) -> Result<(), String> 
             ));
         }
     }
-    let dirs = cfg.codex_roots.iter().chain(&cfg.antigravity_brain_dirs).chain(&cfg.claude_projects_dirs);
+    let dirs = cfg
+        .codex_roots
+        .iter()
+        .chain(&cfg.antigravity_brain_dirs)
+        .chain(&cfg.claude_projects_dirs)
+        .chain(&cfg.browser_dirs);
     for dir in dirs {
         if out_c.starts_with(canon(dir)) {
             return Err(format!(
@@ -141,6 +159,7 @@ enum WorkKind {
     Claude,
     AgTranscript,
     AgArtifact,
+    GeminiWeb,
 }
 
 struct FileJob {
@@ -157,24 +176,26 @@ pub fn sync_all(conn: &mut Connection, cfg: &SourceConfig) -> Result<SyncStats, 
     let wms = load_watermarks(conn).map_err(|e| e.to_string())?;
     let wm_ref = &wms;
 
-    let ((c_tot, c_jobs), (a_tot, a_jobs), (cl_tot, cl_jobs)) = std::thread::scope(|s| {
+    let ((c_tot, c_jobs), (a_tot, a_jobs), (cl_tot, cl_jobs), (b_tot, b_jobs)) = std::thread::scope(|s| {
         let h1 = s.spawn(|| discover_jsonl(&cfg.codex_roots, WorkKind::Codex, wm_ref));
         let h2 = s.spawn(|| discover_ag(&cfg.antigravity_brain_dirs, wm_ref));
         let h3 = s.spawn(|| discover_jsonl(&cfg.claude_projects_dirs, WorkKind::Claude, wm_ref));
-        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
+        let h4 = s.spawn(|| discover_jsonl(&cfg.browser_dirs, WorkKind::GeminiWeb, wm_ref));
+        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap(), h4.join().unwrap())
     });
 
-    let mut files_checked = c_tot + a_tot + cl_tot;
+    let mut files_checked = c_tot + a_tot + cl_tot + b_tot;
     let t3_dirty = cfg.t3_db_path.as_ref().is_some_and(|p| {
         files_checked += 1;
         let key = format!("{}#stat", p.display());
         t3_stat_fp(p).is_some_and(|(i, s, m)| !wm_ref.get(&key).is_some_and(|w| unchanged(w, i, s, m)))
     });
 
-    let mut jobs = Vec::with_capacity(c_jobs.len() + a_jobs.len() + cl_jobs.len());
+    let mut jobs = Vec::with_capacity(c_jobs.len() + a_jobs.len() + cl_jobs.len() + b_jobs.len());
     jobs.extend(c_jobs);
     jobs.extend(a_jobs);
     jobs.extend(cl_jobs);
+    jobs.extend(b_jobs);
 
     if !t3_dirty && jobs.is_empty() {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -505,6 +526,7 @@ fn ingest_jsonl(job: &FileJob, wm: Option<&Watermark>, known: &Known) -> std::io
         WorkKind::Codex => "codex",
         WorkKind::Claude => "claude",
         WorkKind::AgTranscript => "antigravity",
+        WorkKind::GeminiWeb => "gemini_web",
         WorkKind::AgArtifact => unreachable!("artifacts use ingest_ag_artifact"),
     };
     let (sid, repo, proj) = known.resolve(&src, || match job.kind {
@@ -545,6 +567,7 @@ fn ingest_jsonl(job: &FileJob, wm: Option<&Watermark>, known: &Known) -> std::io
         match job.kind {
             WorkKind::Codex => parse_codex_line(line, fallback_ts, &mut st),
             WorkKind::AgTranscript => parse_ag_line(line, fallback_ts, &mut st),
+            WorkKind::GeminiWeb => parse_browser_line(line, fallback_ts, &mut st),
             _ => parse_claude_line(line, fallback_ts, &mut st),
         }
     }
@@ -767,6 +790,48 @@ fn parse_claude_line(line: &[u8], fallback_ts: i64, st: &mut JsonlState) {
     };
     if let Some(c) = clean {
         st.emit(role, kind, ts, c);
+    }
+}
+
+fn parse_browser_line(line: &[u8], fallback_ts: i64, st: &mut JsonlState) {
+    let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
+    if let Some(sid) = v.get("session_id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        st.session_id = sid.into();
+    }
+    let role = match v.get("role").and_then(|x| x.as_str()).unwrap_or("") {
+        "user" => "user",
+        "assistant" | "model" => "assistant",
+        _ => return,
+    };
+    let Some(raw) = v.get("content").and_then(|x| x.as_str()) else { return };
+    if raw.trim().is_empty() {
+        return;
+    }
+    let ts = st.touch_ts(v.get("ts").or_else(|| v.get("timestamp")), fallback_ts);
+    if st.repo.is_none() {
+        if let Some(r) = v.get("repo").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+            st.repo = Some(r.into());
+        } else if let Some((r, root)) = st.resolver.infer_from_text(raw) {
+            st.repo = Some(r);
+            st.project_path = Some(root);
+        }
+    }
+    let text = if st.line_off == 0 {
+        let title = v.get("title").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+        if !title.is_empty()
+            && !title.eq_ignore_ascii_case("gemini")
+            && !title.eq_ignore_ascii_case("google gemini")
+            && !title.eq_ignore_ascii_case("new chat")
+        {
+            format!("[{title}]\n{raw}")
+        } else {
+            raw.to_string()
+        }
+    } else {
+        raw.to_string()
+    };
+    if let Some(clean) = sanitize_message(&text, MAX_MESSAGE_BYTES) {
+        st.emit(role, "message", ts, clean);
     }
 }
 

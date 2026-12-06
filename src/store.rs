@@ -768,13 +768,39 @@ pub fn prepare_fts_query(raw: &str, force_quote: bool) -> String {
 fn make_snippet(content: &str, terms: &[String], window: usize) -> String {
     let lower = content.to_ascii_lowercase();
     let found = terms.iter().find_map(|t| lower.find(t.as_str()).map(|p| (p, t.len())));
-    let (start, end, span) = if let Some((pos, len)) = found {
+    let (mut start, mut end, span) = if let Some((pos, len)) = found {
         let start = ceil_char_boundary(content, pos.saturating_sub(window / 2));
         let end = floor_char_boundary(content, (start + window).min(content.len()));
         (start, end, Some((pos, (pos + len).min(end))))
     } else {
         (0, floor_char_boundary(content, window.min(content.len())), None)
     };
+    // Snap snippet edges to nearby whitespace so excerpts don't start or end mid-word.
+    let (match_start, match_end) = span.unwrap_or((end, start));
+    if start > 0 {
+        let limit = match_start.min(floor_char_boundary(content, (start + 24).min(content.len())));
+        if limit > start {
+            if let Some(ws) = content[start..limit].find(char::is_whitespace) {
+                let next = start + ws;
+                let trimmed = content[next..limit].trim_start();
+                let snapped = limit - trimmed.len();
+                if snapped <= match_start && content.is_char_boundary(snapped) {
+                    start = snapped;
+                }
+            }
+        }
+    }
+    if end < content.len() {
+        let floor = match_end.max(ceil_char_boundary(content, end.saturating_sub(24)));
+        if end > floor {
+            if let Some(ws) = content[floor..end].rfind(char::is_whitespace) {
+                let snapped = floor + ws;
+                if snapped >= match_end && content.is_char_boundary(snapped) {
+                    end = snapped;
+                }
+            }
+        }
+    }
     let mut out = String::with_capacity(window + 16);
     if start > 0 {
         out.push_str("...");

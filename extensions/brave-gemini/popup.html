@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Mathaka — Gemini Bridge</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 300px;
+      padding: 14px;
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      background: #111214;
+      color: #eceef1;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .header img {
+      width: 32px;
+      height: 32px;
+      border-radius: 7px;
+    }
+    .title {
+      font-weight: 600;
+      font-size: 14px;
+      line-height: 1.2;
+    }
+    .sub {
+      color: #9aa0a8;
+      font-size: 11px;
+    }
+    .card {
+      background: #1a1c20;
+      border: 1px solid #282b31;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #6b7280;
+    }
+    .dot.ok { background: #34d399; }
+    .dot.err { background: #f87171; }
+    label.toggle {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .meta {
+      font-size: 12px;
+      color: #c2c7d0;
+      word-break: break-word;
+    }
+    .meta .label { color: #8c939e; }
+    .error {
+      margin-top: 8px;
+      padding: 7px 8px;
+      border-radius: 6px;
+      background: #2b1819;
+      border: 1px solid #5c262a;
+      color: #fca5a5;
+      font-size: 11px;
+      display: none;
+    }
+    .error code {
+      display: block;
+      margin-top: 4px;
+      color: #fde68a;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+    }
+    button {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid #333842;
+      border-radius: 8px;
+      background: #23262d;
+      color: #f3f4f6;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button:hover { background: #2c303a; }
+    button:disabled { opacity: 0.55; cursor: default; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <img src="icons/icon128.png" alt="Mathaka" />
+    <div>
+      <div class="title">Mathaka</div>
+      <div class="sub">Gemini Web → Local SQLite Memory</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div class="badge">
+        <span id="dot" class="dot"></span>
+        <span id="host-status">Checking host…</span>
+      </div>
+      <label class="toggle">
+        <input id="enabled" type="checkbox" checked />
+        <span>Capture</span>
+      </label>
+    </div>
+    <div id="error-box" class="error"></div>
+  </div>
+
+  <div class="card meta">
+    <div><span class="label">Last chat:</span> <span id="last-chat">—</span></div>
+    <div><span class="label">Turns:</span> <span id="last-turns">—</span></div>
+    <div><span class="label">Synced:</span> <span id="last-time">—</span></div>
+  </div>
+
+  <button id="sync-btn" type="button">Sync this Gemini tab now</button>
+
+  <script src="popup.js"></script>
+</body>
+</html>
