@@ -1,4 +1,8 @@
-# Mathaka
+<p align="center">
+  <img src="assets/icon.png" alt="Mathaka icon" width="128" height="128" />
+</p>
+
+<h1 align="center">Mathaka</h1>
 
 *Mathaka* (මතක) is the Sinhala word for memory. It is a single compiled program, written in Rust, that gathers the transcripts left behind by your coding agents—**T3 Code**, **Codex CLI**, **Antigravity**, and **Claude Code**—and keeps them in one local SQLite database where they can be searched in a fraction of a millisecond.
 
