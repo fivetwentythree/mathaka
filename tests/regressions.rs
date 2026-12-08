@@ -232,8 +232,7 @@ fn legacy_database_upgrade_dedups_like_a_fresh_index() {
 
     let legacy = home.join("legacy.db");
     {
-        use std::os::unix::fs::MetadataExt;
-        let st = fs::metadata(&log).unwrap();
+        let (inode, size, mtime_ns) = mathaka::ingest::file_stat(&log).unwrap();
         let c = Connection::open(&legacy).unwrap();
         c.execute_batch(
             "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, harness TEXT, repo TEXT, project_path TEXT, started_at INTEGER, updated_at INTEGER, source_path TEXT);
@@ -246,7 +245,7 @@ fn legacy_database_upgrade_dedups_like_a_fresh_index() {
         c.execute("INSERT INTO events VALUES (1,'first',7,'codex',NULL,?1,'user','message',?2,?3)", rusqlite::params![ts, text, vec![9u8; 32]]).unwrap();
         c.execute(
             "INSERT INTO watermarks VALUES(?1,?2,?3,?4,1)",
-            rusqlite::params![log.to_string_lossy(), st.ino() as i64, st.len() as i64, st.mtime()],
+            rusqlite::params![log.to_string_lossy(), inode, size, mtime_ns / 1_000_000_000],
         )
         .unwrap();
     }
@@ -528,7 +527,7 @@ fn setup_auto_wires_preserves_symlinks_and_uninstall_reverts_cleanly() {
         assert_eq!(fs::metadata(&claude_cfg).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
-    let ag_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&ag_real).unwrap()).unwrap();
+    let ag_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&ag_link).unwrap()).unwrap();
     assert!(ag_json["mcpServers"]["browse"].is_object());
     assert!(ag_json["mcpServers"]["mathaka"]["command"].is_string());
 
@@ -549,7 +548,7 @@ fn setup_auto_wires_preserves_symlinks_and_uninstall_reverts_cleanly() {
     assert!(codex_clean.contains("model = \"gpt-6.1-sol\""));
     assert!(!codex_clean.contains("mcp_servers.mathaka"));
 
-    let ag_clean: serde_json::Value = serde_json::from_str(&fs::read_to_string(&ag_real).unwrap()).unwrap();
+    let ag_clean: serde_json::Value = serde_json::from_str(&fs::read_to_string(&ag_link).unwrap()).unwrap();
     assert!(ag_clean["mcpServers"]["browse"].is_object());
     assert!(ag_clean["mcpServers"].get("mathaka").is_none());
 
