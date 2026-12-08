@@ -337,7 +337,12 @@ fn read_plist_args(path: &Path) -> String {
 #[test]
 fn setup_writes_absolute_db_paths_and_refuses_source_dirs() {
     let dir = TempDir::new().unwrap();
-    let home = fs::canonicalize(dir.path()).unwrap();
+    // Windows current_dir uses drive paths, while canonicalize adds a verbatim prefix.
+    let home = if cfg!(windows) {
+        dir.path().to_path_buf()
+    } else {
+        fs::canonicalize(dir.path()).unwrap()
+    };
     fs::create_dir_all(home.join(".codex/sessions")).unwrap();
     let bin = env!("CARGO_BIN_EXE_mathaka");
     let run = |envs: &[(&str, &Path)], args: &[&str]| {
