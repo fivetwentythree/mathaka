@@ -351,7 +351,7 @@ fn setup_writes_absolute_db_paths_and_refuses_source_dirs() {
         cmd.args(args).output().unwrap()
     };
 
-    let out = run(&[], &["--db", "relative.sqlite", "setup", "--out-dir", "configs"]);
+    let out = run(&[], &["--db", "relative.sqlite", "setup", "--no-daemon", "--out-dir", "configs"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let abs = home.join("relative.sqlite");
     assert!(abs.exists());
@@ -361,13 +361,13 @@ fn setup_writes_absolute_db_paths_and_refuses_source_dirs() {
     assert!(mcp.contains(&abs.display().to_string()));
 
     let env_db = home.join("override.sqlite");
-    let out = run(&[("MATHAKA_DB", &env_db)], &["setup", "--out-dir", "configs2"]);
+    let out = run(&[("MATHAKA_DB", &env_db)], &["setup", "--no-daemon", "--out-dir", "configs2"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let plist = read_plist_args(&home.join("configs2/com.mathaka.sync.plist"));
     assert!(plist.contains(&format!("<string>{}</string>", env_db.display())), "{plist}");
 
     let inside: PathBuf = home.join(".codex/sessions/fixtures");
-    let out = run(&[], &["setup", "--out-dir", inside.to_str().unwrap()]);
+    let out = run(&[], &["setup", "--no-daemon", "--out-dir", inside.to_str().unwrap()]);
     assert!(!out.status.success());
     assert!(!inside.exists());
 }
