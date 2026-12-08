@@ -114,7 +114,7 @@ fn tool_defs() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string"},
+                    "query": {"type": "string", "description": "Search with topic words or a short question such as 'where did we plan cleaning tasks?'. Enclose an exact phrase in double quotes."},
                     "repo": {"type": "string"},
                     "harness": {"type": "string", "enum": ["t3", "codex", "antigravity", "claude", "gemini_web"]},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}

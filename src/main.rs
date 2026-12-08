@@ -1,6 +1,6 @@
 mod fmt;
 
-use fmt::{fmt_num, render_search, render_sql_table, render_stats, Theme};
+use fmt::{fmt_num, render_search, render_show, render_sql_table, render_stats, Theme};
 use mathaka::browser::{
     browser_host_targets, install_native_host, run_native_host, uninstall_native_host,
     DEFAULT_EXTENSION_ID, NATIVE_HOST_NAME,
@@ -24,8 +24,10 @@ use std::time::Instant;
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (mut db_override, mut args, mut i) = (None, Vec::with_capacity(raw.len()), 0);
+    // `--` ends option parsing for the subcommand too, so a literal query can contain `--db`.
+    let mut literal = false;
     while i < raw.len() {
-        if raw[i] == "--db" {
+        if !literal && raw[i] == "--db" {
             let Some(p) = raw.get(i + 1) else {
                 eprintln!("error: --db requires a path");
                 return ExitCode::FAILURE;
@@ -33,6 +35,9 @@ fn main() -> ExitCode {
             db_override = Some(expand_tilde(Path::new(p)));
             i += 2;
             continue;
+        }
+        if !literal && raw[i] == "--" {
+            literal = true;
         }
         args.push(raw[i].clone());
         i += 1;
@@ -70,6 +75,7 @@ fn print_help() {
            doctor                              Check discovered harnesses, DB health, and config\n  \
            sync                                Incremental O(new bytes) sync across all harnesses\n  \
            search <query> [--repo R] [--harness H] [--limit N] [--json]\n  \
+           show <event-id>                     Read one hit plus nearby turns from the same session\n  \
            sql \"<SELECT ...>\"                  Strictly read-only SQL (250 ms timeout, 12 KiB cap)\n  \
            mcp                                 Run JSON-RPC 2.0 stdio MCP server\n  \
            browser install-host [--browser brave|chrome|all] [--extension-id ID] [--dry-run]\n  \
@@ -94,10 +100,8 @@ fn dispatch(db_override: Option<&Path>, args: &[String]) -> Result<(), String> {
     let config_db = (db_path != default_data_dir().join("memory.db")).then_some(db_path.as_path());
     match args[0].as_str() {
         "sync" => cmd_sync(&db_path),
-        "search" | "query" => {
-            ensure_db_exists(&db_path)?;
-            cmd_search(&db_path, &args[1..])
-        }
+        "search" | "query" => cmd_search(&db_path, &args[1..]),
+        "show" => cmd_show(&db_path, &args[1..]),
         "sql" => {
             ensure_db_exists(&db_path)?;
             cmd_sql(&db_path, &args[1..])
@@ -183,26 +187,284 @@ fn cmd_sync(db_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_search(db_path: &Path, args: &[String]) -> Result<(), String> {
-    let (mut parts, mut repo, mut harness, mut limit, mut json_out, mut i) = (Vec::new(), None, None, None, false, 0);
+use mathaka::store::MAX_ROWS as MAX_SEARCH_LIMIT;
+const SHOW_CONTEXT_TURNS: i64 = 2;
+
+#[derive(Default)]
+struct SearchArgs {
+    query: String,
+    repo: Option<String>,
+    harness: Option<String>,
+    limit: Option<usize>,
+    json: bool,
+    help: bool,
+}
+
+fn parse_search_args(args: &[String]) -> Result<SearchArgs, String> {
+    let mut out = SearchArgs::default();
+    let mut parts = Vec::new();
+    let mut literal = false;
+    let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--repo" | "-r" => { i += 1; repo = args.get(i).cloned(); }
-            "--harness" | "-H" => { i += 1; harness = args.get(i).cloned(); }
-            "--limit" | "-l" => { i += 1; limit = args.get(i).and_then(|s| s.parse().ok()); }
-            "--json" => json_out = true,
+        let arg = &args[i];
+        if literal {
+            parts.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => literal = true,
+            "-h" | "--help" => out.help = true,
+            "--json" => out.json = true,
+            "--repo" | "-r" => {
+                out.repo = Some(non_empty_value(args, i, arg)?);
+                i += 1;
+            }
+            "--harness" | "-H" => {
+                out.harness = Some(non_empty_value(args, i, arg)?);
+                i += 1;
+            }
+            "--limit" | "-l" => {
+                out.limit = Some(parse_limit(&option_value(args, i, arg)?)?);
+                i += 1;
+            }
+            tok if tok.starts_with('-') && tok != "-" => {
+                return Err(format!(
+                    "unknown option `{tok}` for `mathaka search`. Run `mathaka search --help` for usage."
+                ));
+            }
             tok => parts.push(tok.to_string()),
         }
         i += 1;
     }
-    let raw_query = parts.join(" ");
-    let ro = ReadOnlyDb::open(db_path, DEFAULT_TIMEOUT_MS).map_err(|e| e.to_string())?;
-    let resp = search_memory(&ro, &raw_query, repo.as_deref(), harness.as_deref(), limit)?;
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
-    } else {
-        print!("{}", render_search(&resp, &raw_query, repo.as_deref(), harness.as_deref(), Theme::detect()));
+    out.query = parts.join(" ").trim().to_string();
+    Ok(out)
+}
+
+fn option_value(args: &[String], i: usize, opt: &str) -> Result<String, String> {
+    match args.get(i + 1) {
+        None => Err(format!("option `{opt}` requires a value")),
+        Some(v) if v == "--" => Err(format!("option `{opt}` requires a value (found `--`)")),
+        // For limit a leading dash is a bad value we want to report as such; for repo/harness it
+        // is almost certainly the next option, so say the value is missing instead.
+        Some(v)
+            if v.starts_with('-')
+                && v != "-"
+                && !matches!(opt, "--limit" | "-l") =>
+        {
+            Err(format!("option `{opt}` requires a value (found `{v}`)"))
+        }
+        Some(v) => Ok(v.clone()),
     }
+}
+
+fn non_empty_value(args: &[String], i: usize, opt: &str) -> Result<String, String> {
+    let v = option_value(args, i, opt)?;
+    if v.trim().is_empty() {
+        return Err(format!("option `{opt}` requires a non-empty value"));
+    }
+    Ok(v)
+}
+
+fn parse_limit(raw: &str) -> Result<usize, String> {
+    let expected = format!("expected a whole number from 1 to {MAX_SEARCH_LIMIT}");
+    let n: i64 = raw
+        .parse()
+        .map_err(|_| format!("invalid limit `{raw}`: {expected}"))?;
+    if !(1..=MAX_SEARCH_LIMIT as i64).contains(&n) {
+        return Err(format!("invalid limit `{raw}`: {expected}"));
+    }
+    Ok(n as usize)
+}
+
+fn print_search_help() {
+    println!(
+        "Search your local session memory (alias: `mathaka query`).\n\n\
+         USAGE:\n  \
+           mathaka search [OPTIONS] <query...>\n  \
+           mathaka search -- <literal query...>\n\n\
+         EXAMPLES:\n  \
+           mathaka search \"where did we plan cleaning tasks?\"\n  \
+           mathaka search error --harness codex --limit 5\n  \
+           mathaka search config --repo memory --json\n  \
+           mathaka search -- --flag-that-is-not-an-option\n\n\
+         OPTIONS:\n  \
+           -r, --repo <name>      Only hits from this repo\n  \
+           -H, --harness <name>   Only hits from this harness (t3, codex, claude, antigravity, gemini_web)\n  \
+           -l, --limit <n>        Maximum hits to return (1-50, default 20)\n  \
+               --json             Print the full JSON response\n  \
+               --                 Treat every following argument as literal query text\n  \
+           -h, --help             Show this help\n\n\
+         Quotes are optional: unquoted words are joined into one query. Use `--` before a\n\
+         query that starts with `-`."
+    );
+}
+
+fn print_search_examples() {
+    println!(
+        "Usage: mathaka search [OPTIONS] <query...>\n\n\
+         Examples:\n  \
+           mathaka search \"where did we plan cleaning tasks?\"\n  \
+           mathaka search error --harness codex --limit 5\n  \
+           mathaka search config --repo memory --json\n  \
+           mathaka search -- --literal-query\n\n\
+         Run `mathaka search --help` for all options."
+    );
+}
+
+fn cmd_search(db_path: &Path, args: &[String]) -> Result<(), String> {
+    let parsed = parse_search_args(args)?;
+    if parsed.help {
+        print_search_help();
+        return Ok(());
+    }
+    if parsed.query.is_empty() {
+        if parsed.json {
+            return Err("search needs a query. Try `mathaka search cleaning tasks --json`.".into());
+        }
+        print_search_examples();
+        return Ok(());
+    }
+    ensure_db_exists(db_path)?;
+    let ro = ReadOnlyDb::open(db_path, DEFAULT_TIMEOUT_MS).map_err(|e| e.to_string())?;
+    let resp = search_memory(
+        &ro,
+        &parsed.query,
+        parsed.repo.as_deref(),
+        parsed.harness.as_deref(),
+        parsed.limit,
+    )?;
+    if parsed.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = show_command_prefix(db_path);
+        print!(
+            "{}",
+            render_search(
+                &resp,
+                &parsed.query,
+                parsed.repo.as_deref(),
+                parsed.harness.as_deref(),
+                &prefix,
+                Theme::detect(),
+            )
+        );
+    }
+    Ok(())
+}
+
+fn show_command_prefix(db_path: &Path) -> String {
+    // A non-default database (from --db, MATHAKA_DB, or config.json) needs the flag repeated in
+    // the copy command; the default path works with a bare `mathaka show <id>`.
+    if db_path == default_data_dir().join("memory.db") {
+        "mathaka".to_string()
+    } else {
+        format!("mathaka --db {}", shell_quote(&db_path.display().to_string()))
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | ':' | '@' | '+' | '=')
+        });
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn parse_event_id(raw: &str) -> Result<i64, String> {
+    let n: i64 = raw
+        .parse()
+        .map_err(|_| format!("invalid event id `{raw}`: expected a positive whole number"))?;
+    if n <= 0 {
+        return Err(format!(
+            "invalid event id `{n}`: must be a positive whole number"
+        ));
+    }
+    Ok(n)
+}
+
+fn set_show_id(slot: &mut Option<i64>, raw: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err("`mathaka show` takes exactly one event id".to_string());
+    }
+    *slot = Some(parse_event_id(raw)?);
+    Ok(())
+}
+
+fn print_show_help() {
+    println!(
+        "Read one search hit plus nearby turns from the same session.\n\n\
+         USAGE:\n  \
+           mathaka show <event-id>\n\n\
+         EXAMPLES:\n  \
+           mathaka show 42\n  \
+           mathaka --db ~/.mathaka/memory.db show 42\n\n\
+         Get an id from `mathaka search <terms>`: every hit prints its own\n\
+         `mathaka show <id>` command."
+    );
+}
+
+fn cmd_show(db_path: &Path, args: &[String]) -> Result<(), String> {
+    let mut id = None;
+    let mut literal = false;
+    for arg in args {
+        if literal {
+            set_show_id(&mut id, arg)?;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => literal = true,
+            "-h" | "--help" => {
+                print_show_help();
+                return Ok(());
+            }
+            tok if tok.starts_with('-') && tok != "-" => {
+                return Err(format!(
+                    "unknown option `{tok}` for `mathaka show`. Run `mathaka show --help` for usage."
+                ));
+            }
+            tok => set_show_id(&mut id, tok)?,
+        }
+    }
+    let Some(id) = id else {
+        return Err(
+            "`mathaka show` requires an event id. Run `mathaka show --help` for usage.".to_string(),
+        );
+    };
+
+    ensure_db_exists(db_path)?;
+    let ro = ReadOnlyDb::open(db_path, DEFAULT_TIMEOUT_MS).map_err(|e| e.to_string())?;
+    let sql = format!(
+        "WITH hit AS (SELECT id, session_id, seq FROM events WHERE id = {id}),
+         preceding AS (
+             SELECT e.id FROM hit h CROSS JOIN events e
+             WHERE e.session_id = h.session_id AND (e.seq, e.id) < (h.seq, h.id)
+             ORDER BY e.seq DESC, e.id DESC LIMIT {SHOW_CONTEXT_TURNS}
+         ), following AS (
+             SELECT e.id FROM hit h CROSS JOIN events e
+             WHERE e.session_id = h.session_id AND (e.seq, e.id) > (h.seq, h.id)
+             ORDER BY e.seq, e.id LIMIT {SHOW_CONTEXT_TURNS}
+         ), nearby AS (
+             SELECT id FROM hit UNION ALL SELECT id FROM preceding UNION ALL SELECT id FROM following
+         )
+         SELECT e.id, e.session_id, e.seq, e.harness, e.repo, e.ts, e.role, e.kind, e.content
+         FROM nearby JOIN events e ON e.id = nearby.id
+         ORDER BY e.id != {id}, abs(e.seq - (SELECT seq FROM hit)), e.id"
+    );
+    let resp = sql_memory(&ro, &sql)?;
+    if resp.rows.is_empty() {
+        return Err(format!(
+            "no event with id {id}. Run `mathaka search <terms>` to find a valid event id."
+        ));
+    }
+    print!("{}", render_show(&resp, id, Theme::detect()));
     Ok(())
 }
 

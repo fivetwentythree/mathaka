@@ -103,6 +103,7 @@ pub fn render_search(
     raw_query: &str,
     repo_filter: Option<&str>,
     harness_filter: Option<&str>,
+    show_prefix: &str,
     theme: Theme,
 ) -> String {
     let mut out = String::new();
@@ -122,6 +123,29 @@ pub fn render_search(
             theme.bold_cyan(&format!("\"{raw_query}\"")),
             filters,
             theme.dim(&format!("{:.2} ms", resp.elapsed_ms)),
+        ));
+        out.push_str(&format!("\n{}\n", theme.bold("Try:")));
+        out.push_str(&format!(
+            "  {} {}\n",
+            theme.dim("•"),
+            "fewer or broader words, or a prefix like `mathaka search 'sql*'`"
+        ));
+        if repo_filter.is_some() || harness_filter.is_some() {
+            out.push_str(&format!(
+                "  {} {}\n",
+                theme.dim("•"),
+                "drop the --repo / --harness filters to widen the search"
+            ));
+        }
+        out.push_str(&format!(
+            "  {} {}\n",
+            theme.dim("•"),
+            "`mathaka sync` if you just finished a session"
+        ));
+        out.push_str(&format!(
+            "  {} {}\n",
+            theme.dim("•"),
+            "`mathaka stats` to see which harnesses and repos are indexed"
         ));
         return out;
     }
@@ -163,7 +187,7 @@ pub fn render_search(
             theme.dim(&format!("· {sid} #{}", h.seq)),
         ));
 
-        let collapsed = collapse_ws(&h.snippet);
+        let collapsed = collapse_ws(&safe_text(&h.snippet));
         let unwrapped = if theme.color {
             unwrap_snippet_marker(&collapsed, &terms)
         } else {
@@ -178,6 +202,200 @@ pub fn render_search(
             out.push_str(&gutter);
             out.push_str(&styled);
             out.push('\n');
+        }
+        // Copyable even on a custom --db: the prefix is exactly what this invocation used.
+        out.push_str(&format!(
+            "{gutter}{} {show_prefix} show {}\n",
+            theme.dim("↳"),
+            h.id
+        ));
+    }
+    out
+}
+
+pub fn render_show(resp: &SqlResponse, target_id: i64, theme: Theme) -> String {
+    let (Some(ci_id), Some(ci_sid), Some(ci_seq), Some(ci_h), Some(ci_repo), Some(ci_ts), Some(ci_role), Some(ci_kind), Some(ci_content)) = (
+        col_index(resp, "id"),
+        col_index(resp, "session_id"),
+        col_index(resp, "seq"),
+        col_index(resp, "harness"),
+        col_index(resp, "repo"),
+        col_index(resp, "ts"),
+        col_index(resp, "role"),
+        col_index(resp, "kind"),
+        col_index(resp, "content"),
+    ) else {
+        return String::new();
+    };
+
+    struct Turn {
+        id: i64,
+        session_id: String,
+        seq: i64,
+        harness: String,
+        repo: Option<String>,
+        ts: i64,
+        role: String,
+        kind: String,
+        content: String,
+    }
+    let mut turns = Vec::with_capacity(resp.rows.len());
+    for row in &resp.rows {
+        turns.push(Turn {
+            id: value_i64(row.get(ci_id)),
+            session_id: value_str(row.get(ci_sid)),
+            seq: value_i64(row.get(ci_seq)),
+            harness: value_str(row.get(ci_h)),
+            repo: value_opt_str(row.get(ci_repo)),
+            ts: value_i64(row.get(ci_ts)),
+            role: value_str(row.get(ci_role)),
+            kind: value_str(row.get(ci_kind)),
+            content: value_str(row.get(ci_content)),
+        });
+    }
+    if !turns.iter().any(|t| t.id == target_id) {
+        return String::new();
+    }
+    // The query returns nearest-first so a size cap can never drop the matched event; display
+    // the surviving turns in conversation order instead.
+    turns.sort_by_key(|t| (t.seq, t.id));
+    let hit = turns.iter().find(|t| t.id == target_id).expect("checked above");
+
+    let mut out = String::new();
+    let source = match hit.repo.as_deref().filter(|r| !r.is_empty()) {
+        Some(repo) => format!(
+            "{} {} {}",
+            theme.harness(&hit.harness),
+            theme.dim("/"),
+            theme.bold(repo)
+        ),
+        None => theme.harness(&hit.harness),
+    };
+    out.push_str(&format!(
+        "{}  {}  {}\n",
+        theme.bold(&format!("Event {}", hit.id)),
+        source,
+        theme.role(&hit.role),
+    ));
+    let sid = &hit.session_id[..floor_char_boundary(&hit.session_id, 12)];
+    out.push_str(&format!(
+        "  {}\n",
+        theme.dim(&format!(
+            "session {sid} · turn #{} · {} · {}",
+            hit.seq,
+            hit.kind,
+            format_relative_time(hit.ts, now_unix_secs())
+        ))
+    ));
+
+    out.push_str(&format!("\n{}\n", theme.bold("Context")));
+    let body_width = theme.width.saturating_sub(6).max(40);
+    for (idx, t) in turns.iter().enumerate() {
+        let matched = t.id == target_id;
+        let marker = if matched {
+            theme.bold_yellow("▶")
+        } else {
+            theme.dim("·")
+        };
+        let tag = if matched {
+            format!("  {}", theme.bold_yellow("matched event"))
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "{marker} {} {}  {}{tag}\n",
+            theme.dim(&format!("#{:<4}", t.seq)),
+            theme.role(&t.role),
+            theme.dim(&format!("id {}", t.id)),
+        ));
+        for raw_line in safe_text(&t.content).split('\n') {
+            let line = raw_line.replace('\t', "    ");
+            if line.trim().is_empty() {
+                out.push('\n');
+                continue;
+            }
+            for wrapped in wrap_words(&line, body_width) {
+                out.push_str("    ");
+                out.push_str(&wrapped);
+                out.push('\n');
+            }
+        }
+        if idx + 1 < turns.len() {
+            out.push('\n');
+        }
+    }
+    if resp.truncated {
+        out.push_str(&format!(
+            "\n{}\n",
+            theme.dim("(context truncated by the read-only size limit)")
+        ));
+    }
+    out
+}
+
+fn col_index(resp: &SqlResponse, name: &str) -> Option<usize> {
+    resp.columns.iter().position(|c| c == name)
+}
+
+fn value_i64(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn value_str(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn value_opt_str(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Keep terminal control sequences and other control bytes out of rendered memory text.
+fn safe_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI: parameters/intermediates up to a final byte in @..~
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC: consume until BEL or ST (ESC \).
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\r' => {}
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
         }
     }
     out

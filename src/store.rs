@@ -503,6 +503,7 @@ impl Drop for TimeoutGuard<'_> {
 
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
+    pub id: i64,
     pub session_id: String,
     pub seq: i64,
     pub harness: String,
@@ -584,13 +585,15 @@ fn run_fts(
     let harness_f = harness.filter(|s| !s.trim().is_empty()).map(str::trim);
     let mut pv: Vec<Box<dyn ToSql>> = vec![Box::new(fts_query.to_string())];
 
+    let select = "SELECT e.id,e.session_id,e.seq,e.harness,e.repo,e.ts,e.role,e.kind,e.content,r.score";
     let sql = if repo_f.is_none() && harness_f.is_none() {
         pv.push(Box::new((limit + 1) as i64));
-        "SELECT e.session_id,e.seq,e.harness,e.repo,e.ts,e.role,e.kind,e.content,r.score
-         FROM (SELECT rowid AS id, bm25(events_fts) AS score FROM events_fts
-               WHERE events_fts MATCH ?1 ORDER BY score LIMIT ?2) r
-         JOIN events e ON e.id=r.id ORDER BY r.score"
-            .to_string()
+        format!(
+            "{select}
+             FROM (SELECT rowid AS id, bm25(events_fts) AS score FROM events_fts
+                   WHERE events_fts MATCH ?1 ORDER BY score LIMIT ?2) r
+             JOIN events e ON e.id=r.id ORDER BY r.score"
+        )
     } else {
         let mut inner = String::from(
             "SELECT e.id AS id, bm25(events_fts) AS score FROM events_fts
@@ -610,8 +613,7 @@ fn run_fts(
         inner.push_str(&format!(" ORDER BY score LIMIT ?{idx}"));
         pv.push(Box::new((limit + 1) as i64));
         format!(
-            "SELECT e.session_id,e.seq,e.harness,e.repo,e.ts,e.role,e.kind,e.content,r.score
-             FROM ({inner}) r JOIN events e ON e.id=r.id ORDER BY r.score"
+            "{select} FROM ({inner}) r JOIN events e ON e.id=r.id ORDER BY r.score"
         )
     };
 
@@ -631,17 +633,18 @@ fn run_fts(
             truncated = true;
             break;
         }
-        let content: String = row.get(7).map_err(|e| e.to_string())?;
+        let content: String = row.get(8).map_err(|e| e.to_string())?;
         hits.push(SearchHit {
-            session_id: row.get(0).map_err(|e| e.to_string())?,
-            seq: row.get(1).map_err(|e| e.to_string())?,
-            harness: row.get(2).map_err(|e| e.to_string())?,
-            repo: row.get(3).map_err(|e| e.to_string())?,
-            ts: row.get(4).map_err(|e| e.to_string())?,
-            role: row.get(5).map_err(|e| e.to_string())?,
-            kind: row.get(6).map_err(|e| e.to_string())?,
+            id: row.get(0).map_err(|e| e.to_string())?,
+            session_id: row.get(1).map_err(|e| e.to_string())?,
+            seq: row.get(2).map_err(|e| e.to_string())?,
+            harness: row.get(3).map_err(|e| e.to_string())?,
+            repo: row.get(4).map_err(|e| e.to_string())?,
+            ts: row.get(5).map_err(|e| e.to_string())?,
+            role: row.get(6).map_err(|e| e.to_string())?,
+            kind: row.get(7).map_err(|e| e.to_string())?,
             snippet: make_snippet(&content, &terms, 200),
-            score: row.get(8).map_err(|e| e.to_string())?,
+            score: row.get(9).map_err(|e| e.to_string())?,
         });
     }
     let count = hits.len();
@@ -738,13 +741,55 @@ pub fn sql_memory(db: &ReadOnlyDb, sql: &str) -> Result<SqlResponse, String> {
     Ok(resp)
 }
 
+const QUESTION_INTERROGATIVES: &[&str] =
+    &["where", "when", "why", "how", "what", "who", "whom", "whose", "which"];
+const QUESTION_AUX: &[&str] = &[
+    "did", "do", "does", "is", "are", "was", "were", "am", "can", "could", "should", "would",
+    "will", "shall", "may", "might", "must", "have", "has", "had",
+];
+const QUESTION_PRONOUNS: &[&str] = &[
+    "i", "we", "you", "he", "she", "it", "they", "me", "us", "them", "my", "our", "your", "their",
+    "this", "that", "these", "those",
+];
+
+fn word_and_rest(input: &str) -> (&str, &str) {
+    let (word, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    (word, rest.trim_start())
+}
+
+/// Recognize a question opening before discarding any words. A bare auxiliary can also be a
+/// technical term ("CAN bus", "do while"), and an ordinary keyword query must keep it.
+fn question_topic(raw: &str) -> &str {
+    let input = raw.trim().trim_end_matches('?').trim_end();
+    let (first, after_first) = word_and_rest(input);
+    let (second, after_second) = word_and_rest(after_first);
+    let among = |word: &str, choices: &[&str]| choices.iter().any(|x| word.eq_ignore_ascii_case(x));
+    let is_wh_question = among(first, QUESTION_INTERROGATIVES);
+    let mut topic = if is_wh_question && among(second, QUESTION_AUX) {
+        let (subject, rest) = word_and_rest(after_second);
+        if among(subject, QUESTION_PRONOUNS) { rest } else { after_second }
+    } else if (first.eq_ignore_ascii_case("how") && second.eq_ignore_ascii_case("to"))
+        || (among(first, QUESTION_AUX) && among(second, QUESTION_PRONOUNS))
+    {
+        after_second
+    } else {
+        return raw;
+    };
+    let (article, rest) = word_and_rest(topic);
+    if among(article, &["the", "a", "an"]) {
+        topic = rest;
+    }
+    if topic.is_empty() { raw } else { topic }
+}
+
 pub fn prepare_fts_query(raw: &str, force_quote: bool) -> String {
-    let has_syntax =
-        raw.contains('"') || raw.contains(" OR ") || raw.contains(" NEAR") || raw.ends_with('*');
+    let has_syntax = raw.contains('"') || raw.contains("NEAR(") || raw.ends_with('*')
+        || raw.split_whitespace().any(|term| matches!(term, "AND" | "OR" | "NOT"));
     if !force_quote && has_syntax {
         return raw.into();
     }
-    let parts: Vec<String> = raw
+    let terms = if force_quote { raw } else { question_topic(raw) };
+    let parts: Vec<String> = terms
         .split_whitespace()
         .filter_map(|t| {
             let c = t.replace('"', "");
